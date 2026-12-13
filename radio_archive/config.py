@@ -27,6 +27,9 @@ class Station:
     # Ne u Povídky (Triton vkládá před pořad reklamy, titulek sedí na konec reklamy) ani u Diany
     # (mezi pořady ticho ~0,5 s před titulkem, played_at z AzuraCastu je naopak o ~4 s pozdější).
     start_from_api: bool = False
+    # Reklama na konci pořadu (Triton u Povídky): když za pořadem následuje reklamní blok, konec výřezu
+    # určuje délka z API a ta bývá o 4–18 s delší než pořad → odstřihnout, co zaznělo i jinde (fingerprint).
+    trim_ads: bool = False
 
     @property
     def ext(self) -> str:
@@ -41,7 +44,7 @@ ALL_STATIONS: dict[str, Station] = {
         # ice*.radia.cz u Povídky posílá prázdný StreamTitle → bereme stejný stream přes Triton, ten titulky má
         Station("povidka", "Rádio Povídka",
                 "https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_POVIDKAAAC_128.aac", "aac",
-                "radia", "radio-povidka", "https://radia.cz", "Povídka"),
+                "radia", "radio-povidka", "https://radia.cz", "Povídka", trim_ads=True),
         Station("diana", "Comedy Club R@dio Diana", "https://westradio.cz/listen/comedy_club/radio.mp3",
                 "mp3", "azuracast", "comedy_club", "https://westradio.cz", "Humor", fix_cp1250=True),
     )

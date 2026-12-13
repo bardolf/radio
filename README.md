@@ -26,11 +26,21 @@ knihovny **jednou**. Opakování jen započítá. Cíl: soukromá záloha pro p�
    „neúplné“. Pořad se chytí při dalším vysílání.
 4. **Duplicity:** klíč = normalizovaný `interpret|název` (bez diakritiky, `&` = `a`). Co už je
    v knihovně, se nestříhá. Evidence je v SQLite, platí i když soubory později přesuneš jinam.
+   Stejný pořad ale chodí i pod jiným jménem autora (Humor × Diana, Diana bez diakritiky × s ní):
+   při stejném názvu a podobné délce rozhodne obálka hlasitosti prvních 6 minut (10 hodnot/s,
+   tabulka `envelopes`, takže porovnání nebudí HDD). Podle názvu a délky to nejde, „Proč chci vést
+   zanedbanou mládež“ má dvě různé nahrávky lišící se o 10 s. Starším položkám se obálka
+   dopočítá při nočním přesunu.
 5. **Střih** bez překódování: bajty ze spoolu ± rezerva (3 s), zarovnání na celé rámce ADTS/MP3,
    ffmpeg `-c copy` do `.m4a`/`.mp3` s tagy a obálkou. U Humoru přichází titulek o 9–16 s později
    než zvuk, a pokaždé jinak; začátek se proto posouvá podle zpoždění titulku za API na začátku
    a konec podle zpoždění na konci. Délka se měří v čase zvuku, ne v bajtech (Triton posílá
    o ~1 % víc, než hlásí `icy-br`).
+   **Reklama na konci (Povídka):** když za pořadem následuje reklamní blok (titulek dalšího pořadu
+   přijde pozdě), konec určuje délka z API a ta bývá o 4–18 s delší než pořad. Spoty se ale
+   opakují: konec výřezu se porovná (tvar vlny, 2 kHz) s reklamními bloky za ostatními pořady
+   z posledních 7 dní (`adlib/`) a co v nich zaznělo, se odstřihne (nejvýš 45 s, jen jiní autoři,
+   viz `fingerprint.py`). Spot, který zatím nikde jinde nehrál, zůstane.
 6. **Čekárna → HDD:** hotové pořady leží na SSD (`outbox/`) a jednou denně (`FLUSH_AT`) se
    najednou přesunou do knihovny na HDD. Nahrávání ani stříhání na HDD nesahá (kolize jmen se
    řeší podle databáze a až při přesunu), takže se rotační disk budí jen kvůli přesunu
@@ -65,7 +75,7 @@ Vlastní login aplikace nemá, patří za reverse proxy s basic_auth.
 
 | proměnná | výchozí | význam |
 |---|---|---|
-| `DATA_DIR` | `data` | SSD: `radio.db`, `spool/`, `outbox/` |
+| `DATA_DIR` | `data` | SSD: `radio.db`, `spool/`, `outbox/`, `adlib/` (reklamní bloky, 7 dní) |
 | `LIBRARY_DIR` | `library` | HDD: knihovna |
 | `STATIONS` | `humor,povidka,diana` | které stanice nahrávat |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | web (kontejner nastavuje `HOST=0.0.0.0`) |
@@ -78,23 +88,24 @@ Knihovna podle odhadu: Humor ~1 100 pořadů ≈ 13 GB, Povídka ~1 100 povídek
 
 ## Běh
 
-Bez závislostí mimo standardní knihovnu Pythonu (≥ 3.12) a `ffmpeg` v PATH.
+Python ≥ 3.12, `ffmpeg` v PATH a numpy (`requirements.txt`, otisky zvuku).
 
 ```bash
-python3 -m unittest discover -p 'test_*.py'   # testy (end-to-end s falešným ICY serverem, scénáře zpracování)
-DATA_DIR=/tmp/r/data LIBRARY_DIR=/tmp/r/lib HOST=127.0.0.1 PORT=8096 python3 -m radio_archive
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m unittest discover -p 'test_*.py'   # testy (falešný ICY server, scénáře zpracování)
+DATA_DIR=/tmp/r/data LIBRARY_DIR=/tmp/r/lib HOST=127.0.0.1 PORT=8096 .venv/bin/python -m radio_archive
 ```
 
 ### Nasazení na server (rootless podman + Quadlet, repo fspi-server)
 
 Nasazená kopie je vendorovaná v `~/projects/fspi-server/config/containers/radio/` (vzor desktop-on-off):
-Quadlet `radio.container`, `Containerfile` a `radio_archive/`. Krok 24 tam builduje image
+Quadlet `radio.container`, `Containerfile`, `requirements.txt` a `radio_archive/`. Krok 24 tam builduje image
 `localhost/radio-archiv:1`, vytváří `/srv/radio` a `/media/disk3/audio/radio` (2775, skupina smbgrp)
 a při změně image nebo Quadletu službu restartuje. Po změně kódu tady:
 
 ```bash
-python3 -m unittest discover -p 'test_*.py'
-rsync -a --delete --exclude __pycache__ radio_archive Containerfile .containerignore \
+.venv/bin/python -m unittest discover -p 'test_*.py'
+rsync -a --delete --exclude __pycache__ radio_archive Containerfile .containerignore requirements.txt \
       ~/projects/fspi-server/config/containers/radio/
 bash ~/projects/fspi-server/steps/24_containers.sh
 journalctl --user -u radio -f

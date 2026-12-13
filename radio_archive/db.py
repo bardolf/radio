@@ -84,6 +84,10 @@ CREATE TABLE IF NOT EXISTS items(           -- knihovna: každý pořad jednou (
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS items_key ON items(key);
+CREATE TABLE IF NOT EXISTS envelopes(       -- obálka hlasitosti začátku položky (stejná nahrávka pod jiným jménem)
+  item_id INTEGER PRIMARY KEY,
+  env BLOB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS items_relpath ON items(relpath);
 CREATE TABLE IF NOT EXISTS upcoming(        -- program dopředu (z API)
   station TEXT NOT NULL,

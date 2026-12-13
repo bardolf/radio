@@ -2,10 +2,12 @@
 
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from radio_archive import db
 from radio_archive.config import Config, Station
@@ -52,6 +54,18 @@ class WebTest(unittest.TestCase):
             code, _, body = self.req(p)
             self.assertIn(code, (200, 400), p)
             self.assertNotIn("<rádio>".encode(), body)  # escapování
+
+    def test_stream_error_red_only_while_down(self):
+        now = time.time()
+        rec = SimpleNamespace(state="nahrává", error="EOFError: server ukončil stream", error_at=now - 3600,
+                              session_started=now - 3595, title="Pořad", title_since=now - 60, reconnects=1)
+        poll = SimpleNamespace(error=None, last_ok=now)
+        app = App(self.proc.cfg, {"test": rec}, {"test": poll}, self.proc)
+        page = app.page_overview()
+        self.assertNotIn('class="small red"', page)
+        self.assertIn("obnoveno za 5 s", page)
+        rec.state = "čeká 5 s na nové spojení"
+        self.assertIn('<div class="small red">stream', app.page_overview())
 
     def test_csrf(self):
         code, _, _ = self.req("/akce/flush", "POST", {"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})

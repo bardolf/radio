@@ -7,14 +7,15 @@ import filecmp
 import logging
 import os
 import shutil
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import audio, db
+from . import audio, db, fingerprint
 from .config import Config, Station
-from .textfix import fix_cp1250, make_key, safe_name, same_numbers, similarity, split_part, split_title
+from .textfix import fix_cp1250, make_key, norm, safe_name, same_numbers, similarity, split_part, split_title
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,17 @@ EXTRA_TAIL = 120  # s: úsek smí být o tolik delší než pořad (skrytá zně
 VERSION_TOL = 60  # s: stejný název a délka jiná o víc než max(60 s, 10 %) = jiný obsah/verze
 MAX_API_LAG = 40  # s: větší zpoždění titulku za API = něco jiného (reklama, chyba API) → nevěřit mu
 STALE = MAX_LEN + MATCH_WAIT + 3600  # s: starší nezpracované úseky už nedrží spool
+# Reklama na konci pořadu (stanice s trim_ads), viz fingerprint.py
+AD_GAP = 5  # s: titulek dalšího pořadu přišel o víc než tolik později, než podle API skončil tenhle → reklamy
+AD_TAIL = 60  # s: konec výřezu, ve kterém se reklama hledá
+AD_MAX_TRIM = 45  # s: víc už reklama vlezlá do výřezu není (2026-12-12 pozorováno 4–18 s)
+# Knihovna reklam = reklamní bloky za ostatními pořady stanice: od AD_LIB_BEFORE s před koncem pořadu podle API
+# (reklama do něj vlézá až o 18 s) po AD_LIB_AFTER s za titulkem dalšího pořadu
+AD_LIB_BEFORE = 30
+AD_LIB_AFTER = 10
+AD_LIB_MAX = 300  # s: nejdelší uložený blok
+AD_LIB_DAYS = 7  # dekódované konce (2 kHz, ~0,6 MB) přežijí spool: víc odvysílání = víc poznaných spotů
+ENVELOPE_BACKFILL = 20  # obálek starších položek v čekárně za jeden úklid
 
 
 def fmt_dur(s: float | None) -> str:
@@ -344,8 +356,21 @@ class Processor(threading.Thread):
         relpath = self.unique_relpath(artist, title, st.ext, target)
         tags = self.tags(st, artist, title, album, s["wall_start"])
         out = self.cfg.outbox_dir / relpath
-        seconds = audio.extract([(p, a) for p, a, _ in needed], b_from, b_to, st.fmt, out, tags, cover,
-                                self.tmp_dir, max_seconds)
+        parts = [(p, a) for p, a, _ in needed]
+        seconds = audio.extract(parts, b_from, b_to, st.fmt, out, tags, cover, self.tmp_dir, max_seconds)
+        notes = [] if verified else ["uloženo jen podle titulku ve streamu (bez API)"]
+        # za pořadem reklamní blok (titulek dalšího přišel pozdě) → konec určila délka z API a může v něm být reklama
+        if st.trim_ads and max_seconds is not None and s["wall_end"] - s["wall_start"] - expected > AD_GAP:
+            try:
+                cut = self.ad_cut(st, s, out, seconds, pre, artist)
+            except Exception as e:  # ořez je bonus, pořad se uloží i bez něj
+                log.warning("[%s] hledání reklamy v %s: %s", st.slug, relpath, e)
+                cut = None
+            if cut is not None:
+                full, max_seconds = seconds, cut
+                seconds = audio.extract(parts, b_from, b_to, st.fmt, out, tags, cover, self.tmp_dir, max_seconds)
+                notes.append(f"na konci odstřiženo {full - seconds:.0f} s reklamy")
+                log.info("[%s] %s – %s: odstřiženo %.1f s reklamy", st.slug, artist, title, full - seconds)
         if max_seconds is not None:
             want = min(want, max_seconds)
         if seconds < want - max(3.0, 0.03 * want):
@@ -353,6 +378,21 @@ class Processor(threading.Thread):
             self.set_status(s["id"], "error",
                             f"ve spoolu chybí data: vyříznuto {fmt_dur(seconds)} z {fmt_dur(want)}", **extra)
             return
+        try:
+            env = fingerprint.envelope_file(out)
+        except Exception as e:
+            log.warning("[%s] obálka %s: %s", st.slug, relpath, e)
+            env = None
+        if target is None and env is not None:
+            twin = self.same_recording(key, title, content, env)
+            if twin is not None:
+                out.unlink(missing_ok=True)
+                remove_empty_parents(out, self.cfg.outbox_dir)
+                self.set_status(s["id"], "ignored" if twin["status"] == "ignored" else "duplicate",
+                                f"stejná nahrávka jako {twin['artist']} – {twin['title']}", item_id=twin["id"],
+                                **extra)
+                log.info("[%s] %s – %s: stejná nahrávka jako položka %d", st.slug, artist, title, twin["id"])
+                return
         now = time.time()
         try:
             with db.tx() as c:
@@ -368,10 +408,11 @@ class Processor(threading.Thread):
                     c.execute("UPDATE items SET artist=?, title=?, album=?, station=?, duration=?, content_dur=?, "
                               "verified=?, relpath=?, location='outbox', size=?, status='ok', recorded_at=?, "
                               "segment_id=? WHERE id=?", (*vals, item_id))
-                reason = None if verified else "uloženo jen podle titulku ve streamu (bez API)"
+                if env is not None:
+                    c.execute("INSERT OR REPLACE INTO envelopes(item_id, env) VALUES(?,?)", (item_id, env))
                 c.execute("UPDATE segments SET status='saved', reason=?, updated_at=?, artist=?, title=?, "
                           "play_id=?, item_id=? WHERE id=?",
-                          (reason, now, artist, title, extra["play_id"], item_id, s["id"]))
+                          ("; ".join(notes) or None, now, artist, title, extra["play_id"], item_id, s["id"]))
                 replaced = [i["id"] for i in superseded] + ([target["id"]] if target is not None else [])
                 for old_id in replaced:
                     c.execute("UPDATE segments SET status='duplicate', reason='nahrazeno novější nahrávkou', "
@@ -380,6 +421,7 @@ class Processor(threading.Thread):
                 for i in superseded:
                     c.execute("UPDATE segments SET item_id=? WHERE item_id=?", (item_id, i["id"]))
                     c.execute("DELETE FROM items WHERE id=?", (i["id"],))
+                    c.execute("DELETE FROM envelopes WHERE item_id=?", (i["id"],))
         except BaseException:
             if target is None or target["relpath"] != relpath or target["location"] != "outbox":
                 out.unlink(missing_ok=True)
@@ -390,6 +432,109 @@ class Processor(threading.Thread):
         for i in superseded:
             self.drop_file(i)
         log.info("[%s] uloženo: %s – %s (%s)", st.slug, artist, title, fmt_dur(seconds))
+
+    # ------------------------------------------------- otisky zvuku
+    @property
+    def adlib_dir(self) -> Path:
+        return self.cfg.data_dir / "adlib"  # dekódované konce úseků (knihovna reklam), úklid po AD_LIB_DAYS
+
+    def ad_library(self, st: Station, s, artist: str) -> list:
+        """Reklamní bloky za ostatními pořady stanice z posledních AD_LIB_DAYS dní (titulek dalšího pořadu přišel
+        pozdě). Bez pořadů stejného autora (díly seriálu mívají stejné titulky a znělky, opakovaný pořad stejný
+        konec) a bez úseků, které se s tímhle překrývají. Ze spoolu se dekódují jednou, pak se berou z adlib/."""
+        self.adlib_dir.mkdir(parents=True, exist_ok=True)
+        own = norm(artist)
+        rate = s["byte_rate"] or 16000
+        pad_b, pad_a = int(self.cfg.pad_before * rate), int(self.cfg.pad_after * rate)
+        lib, sessions = [], {}
+        for x in db.conn().execute(
+                "SELECT x.id, x.session_id, x.byte_start, x.byte_end, x.wall_start, x.wall_end, x.artist, "
+                "x.raw_title, p.duration, se.byte_rate FROM segments x JOIN sessions se ON se.id = x.session_id "
+                "JOIN plays p ON p.id = x.play_id WHERE x.station=? AND x.id<>? AND x.byte_end IS NOT NULL "
+                "AND x.wall_end > ? AND p.duration > 0 AND x.wall_end - x.wall_start - p.duration > ? ORDER BY x.id",
+                (st.slug, s["id"], time.time() - AD_LIB_DAYS * 86400, AD_GAP)).fetchall():
+            name = x["artist"] or split_title(fix_cp1250(x["raw_title"]) if st.fix_cp1250 else x["raw_title"])[0]
+            if norm(name or "") == own:
+                continue
+            x_rate = x["byte_rate"] or 16000
+            gap = x["wall_end"] - x["wall_start"] - x["duration"]
+            lo = max(x["byte_start"], x["byte_end"] - int(min(gap + AD_LIB_BEFORE, AD_LIB_MAX) * x_rate))
+            hi = x["byte_end"] + int(AD_LIB_AFTER * x_rate)
+            if x["session_id"] == s["session_id"] and lo < s["byte_end"] + pad_a and hi > s["byte_start"] - pad_b:
+                continue
+            f = self.adlib_dir / f"{x['id']}.pcm"
+            if not f.exists():
+                chunks = sessions.setdefault(x["session_id"], self.session_chunks(x["session_id"]))
+                needed = [(p, a, e, ok) for p, a, e, ok in chunks if a < hi and (e is None or e > lo)]
+                if not needed or not all(ok for *_, ok in needed) or (needed[-1][2] or 0) < hi:
+                    continue  # spool už je smazaný nebo konec ještě není nahraný
+                with tempfile.TemporaryDirectory(dir=self.tmp_dir, prefix="adlib-") as td:
+                    raw = Path(td) / f"x.{st.fmt}"
+                    audio.copy_range([(p, a) for p, a, _, _ in needed], lo, hi, st.fmt, raw)
+                    fingerprint.save_pcm(f, fingerprint.decode_raw(raw, st.fmt, fingerprint.AD_RATE))
+            lib.append(fingerprint.load_pcm(f))
+        return lib
+
+    def ad_cut(self, st: Station, s, out: Path, seconds: float, pre: float, artist: str) -> float | None:
+        """Kde v uloženém výřezu začíná reklama (sekundy od začátku souboru), None = konec je čistý."""
+        tail_len = min(AD_TAIL, seconds - pre - 1)  # nesahat na začátek pořadu
+        if tail_len < fingerprint.AD_WIN + 1:
+            return None
+        library = self.ad_library(st, s, artist)
+        if not library:
+            return None
+        tail = fingerprint.decode_file(out, fingerprint.AD_RATE, from_end=tail_len)
+        i = fingerprint.ad_start(tail, library, AD_MAX_TRIM)
+        if i is None:
+            return None
+        cut = seconds - (len(tail) - i) / fingerprint.AD_RATE
+        return cut if seconds - cut >= 0.5 else None
+
+    def item_envelope(self, item) -> bytes | None:
+        """Obálka položky z DB, případně spočítaná ze souboru (u knihovny to vzbudí HDD, proto se dopočítává
+        hlavně při nočním přesunu)."""
+        r = db.conn().execute("SELECT env FROM envelopes WHERE item_id=?", (item["id"],)).fetchone()
+        if r is not None:
+            return r["env"]
+        p = self.item_path(item)
+        if p is None or not p.exists():
+            return None
+        env = fingerprint.envelope_file(p)
+        db.conn().execute("INSERT OR REPLACE INTO envelopes(item_id, env) VALUES(?,?)", (item["id"], env))
+        return env
+
+    def same_recording(self, key: str, title: str, content: float, env: bytes):
+        """Položka se stejným názvem pod jiným jménem autora (Humor × Diana, Diana bez diakritiky × s ní),
+        která je stejná nahrávka. Jen podle názvu a délky to nejde: „Proč chci vést zanedbanou mládež“ má
+        dvě nahrávky lišící se o 10 s."""
+        for it in db.conn().execute(
+                "SELECT * FROM items WHERE key<>? AND status IN ('ok','ignored') "
+                "AND substr(key, instr(key, '|') + 1)=? ORDER BY id", (key, norm(title))).fetchall():
+            if not same_version(it["content_dur"], content):
+                continue
+            try:
+                other = self.item_envelope(it)
+            except Exception as e:
+                log.warning("obálka položky %d: %s", it["id"], e)
+                continue
+            if other is not None and fingerprint.envelope_score(env, other) >= fingerprint.ENV_MATCH:
+                return it
+        return None
+
+    def backfill_envelopes(self, locations: tuple[str, ...], limit: int | None = None) -> None:
+        """Dopočítá obálky položek, které je ještě nemají (uložené před zavedením obálek)."""
+        marks = ",".join("?" * len(locations))
+        rows = db.conn().execute(
+            f"SELECT * FROM items WHERE location IN ({marks}) AND status='ok' AND id NOT IN "
+            f"(SELECT item_id FROM envelopes) ORDER BY id" + (f" LIMIT {int(limit)}" if limit else ""),
+            locations).fetchall()
+        for it in rows:
+            if self.stop.is_set():
+                return
+            try:
+                self.item_envelope(it)
+            except Exception as e:
+                log.warning("obálka položky %d (%s): %s", it["id"], it["relpath"], e)
 
     def unique_relpath(self, artist: str, title: str, ext: str, own=None) -> str:
         """Volné jméno podle DB a čekárny. Knihovnu na HDD záměrně nekontroluje (budilo by to disk),
@@ -514,6 +659,7 @@ class Processor(threading.Thread):
         msg = f"přesunuto {moved} pořadů" + (f", {failed} selhalo (viz log)" if failed else "")
         self.last_flush = (time.time(), msg)
         log.info("přesun do knihovny: %s", msg)
+        self.backfill_envelopes(("library", "outbox"))  # HDD je teď vzhůru: obálky položek uložených dřív
 
     # ------------------------------------------------- úklid
     def janitor(self) -> None:
@@ -546,6 +692,14 @@ class Processor(threading.Thread):
             log.info("spool: smazáno %d starých souborů", removed)
         # neúplné úseky (přerušené spojení, restart) mají smysl jen, dokud je k nim zvuk („Uložit i tak“)
         c.execute("DELETE FROM segments WHERE status='incomplete' AND COALESCE(wall_end, wall_start) < ?", (limit,))
+        # knihovna reklam: konce úseků za posledních AD_LIB_DAYS dní
+        if self.adlib_dir.is_dir():
+            live = {r[0] for r in c.execute("SELECT id FROM segments WHERE wall_end > ?",
+                                            (now - AD_LIB_DAYS * 86400,))}
+            for f in self.adlib_dir.iterdir():
+                if not (f.suffix == ".pcm" and f.stem.isdigit() and int(f.stem) in live):
+                    f.unlink(missing_ok=True)
+        self.backfill_envelopes(("outbox",), ENVELOPE_BACKFILL)
         # osiřelé soubory v čekárně (pád mezi uložením a zápisem do DB, mezi přesunem a smazáním)
         known = {r[0] for r in c.execute("SELECT relpath FROM items WHERE location='outbox'")}
         for f in list(self.cfg.outbox_dir.rglob("*")):

@@ -187,8 +187,13 @@ class App:
             day = st["day"]
             day_txt = " · ".join(f"{STATUS.get(k, (k,))[0]} {v}" for k, v in sorted(day.items(), key=lambda x: -x[1]))
             err = ""
-            if r.error and r.error_at and time.time() - r.error_at < 6 * 3600:
+            if r.error and r.error_at and not ok:  # stream právě nejede → chyba je aktuální
                 err += f'<div class="small red">stream {fmt_time(r.error_at)}: {e(r.error)}</div>'
+            elif r.error and r.error_at and time.time() - r.error_at < 6 * 3600 and r.session_started:
+                # servery stream občas utnou a za pár sekund nahrávání pokračuje: jen šedá poznámka, ne poplach
+                down = max(0, r.session_started - r.error_at)
+                err += (f'<div class="small mut" title="{e(r.error)}">výpadek streamu {fmt_time(r.error_at)}, '
+                        f'obnoveno za {down:.0f} s</div>')
             if p.error:
                 err += f'<div class="small red">API: {e(p.error)}</div>'
             since = f' <span class="mut small">od {fmt_time(r.title_since)}</span>' if r.title_since else ""

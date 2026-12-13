@@ -21,9 +21,9 @@ RATE = 16000
 class Scenario:
     """Spool z kousků zvuku [(titulek ve streamu nebo None = bez změny titulku, sekundy)]."""
 
-    def __init__(self, td: Path, parts, pad=1.0, start_from_api=False):
+    def __init__(self, td: Path, parts, pad=1.0, start_from_api=False, trim_ads=False):
         self.st = Station("test", "Testovací rádio", "http://x", "aac", "radia", "x", "http://x", "Humor",
-                          start_from_api=start_from_api)
+                          start_from_api=start_from_api, trim_ads=trim_ads)
         (td / "library").mkdir()
         self.cfg = Config(data_dir=td / "data", library_dir=td / "library", host="127.0.0.1", port=0,
                           stations=[self.st], spool_keep_hours=48, pad_before=pad, pad_after=pad, flush_at="")
@@ -34,7 +34,7 @@ class Scenario:
         for i, (title, secs) in enumerate(parts):
             if title is not None:
                 marks.append((len(data), title))
-            data += encode("aac", 300 + 60 * i, secs)
+            data += secs if isinstance(secs, bytes) else encode("aac", 300 + 60 * i, secs)  # bytes = hotový zvuk
         (spool / "a.aac").write_bytes(data)
         c = db.conn()
         self.t0 = time.time() - 3600
